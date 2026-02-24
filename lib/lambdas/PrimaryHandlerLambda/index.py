@@ -5,6 +5,7 @@ from datetime import datetime
 from send_email import send_email
 from send_sms import send_sms
 from send_whatsapp import send_whatsapp
+from send_line import send_line
 
 sqs = boto3.client('sqs')
 dynamodb = boto3.resource('dynamodb')
@@ -48,8 +49,9 @@ def lambda_handler(event, context):
                 'send_body': fc[fc['channel']]
             }
             
-            if 'configuration_set' in fc['channel']:
-                fallback_message_body['configuration_set'] = fc['channel']['configuration_set']
+            # Include configuration_set if present in the channel-specific data
+            if 'configuration_set' in fc[fc['channel']]:
+                fallback_message_body['configuration_set'] = fc[fc['channel']]['configuration_set']
 
             sqs.send_message(
                 QueueUrl=os.environ['FALLBACK_QUEUE_URL'],
@@ -102,6 +104,19 @@ def send_message(channel, sender, recipient, content):
             "message": content['message']
         }
         return send_whatsapp(sender, recipient, send_body)
+    elif channel == "line":
+        send_body = {
+            "message": content['message']
+        }
+        result = send_line(sender, recipient, send_body)
+        
+        # send_line returns a tuple of (aws_message_id, line_message_id)
+        if result:
+            aws_message_id, line_message_id = result
+            # Store the mapping between AWS and LINE message IDs
+            store_line_mapping(aws_message_id, line_message_id)
+            return aws_message_id
+        return None
 
 def store_message(message_id, recipient, sender, send_body, channel, use_case, fallback_channel, pc_message_sent_timestamp, fallback_body):
     table = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
@@ -116,4 +131,25 @@ def store_message(message_id, recipient, sender, send_body, channel, use_case, f
         'fallback_channel': fallback_channel,
         'pc_message_sent_timestamp': pc_message_sent_timestamp,
         'fallback_body': fallback_body
+    })
+
+def store_line_mapping(aws_message_id, line_message_id):
+    """
+    Store mapping between AWS and LINE message IDs.
+    
+    Args:
+        aws_message_id: AWS-generated message ID
+        line_message_id: LINE platform message ID
+    """
+    import time
+    mapping_table = dynamodb.Table(os.environ['LINE_MAPPING_TABLE'])
+    
+    # Calculate TTL (7 days from now)
+    ttl = int(time.time()) + (7 * 24 * 60 * 60)
+    
+    mapping_table.put_item(Item={
+        'line_msg_id': line_message_id,
+        'aws_msg_id': aws_message_id,
+        'timestamp': datetime.utcnow().isoformat(),
+        'ttl': ttl
     })

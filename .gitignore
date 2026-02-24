@@ -12,3 +12,37 @@ test/
 
 # Ignore all examples-1.json files in botocore
 lib/lambdas/*/botocore/data/**/examples-1.json
+
+# Kiro IDE files
+.kiro/
+
+# OS files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# IDE files
+.vscode/
+.idea/
+*.iml
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.py[cod]
+*$py.class
+
+# Coverage reports
+.coverage
+htmlcov/
+.pytest_cache/
+.hypothesis/
+
+# Environment files
+.env
+.env.local
+*.env
