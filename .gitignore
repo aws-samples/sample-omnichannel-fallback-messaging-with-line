@@ -46,3 +46,6 @@ htmlcov/
 .env
 .env.local
 *.env
+
+# Blog content (local only)
+blog/

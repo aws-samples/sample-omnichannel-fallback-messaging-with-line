@@ -23,8 +23,23 @@ def lambda_handler(event, context):
             channel_data = pc[pc['channel']]
             message_id = send_message(pc['channel'], pc['sender'], pc['recipient'], channel_data)
             
+            # If send failed, generate a fallback UUID so we can still track it in DynamoDB
+            if not message_id:
+                import uuid
+                message_id = f"{pc['channel']}-failed-{uuid.uuid4()}"
+                print(f"Generated fallback message ID: {message_id}")
+            
             # Generate timestamp for when the primary channel message was sent
             pc_message_sent_timestamp = datetime.utcnow().isoformat()
+
+            # For LINE, a successful send means LINE accepted the message.
+            # LINE doesn't provide delivery webhooks, so mark as 'delivered'
+            # immediately. For other channels (SES, SMS, WhatsApp), use 'sent'
+            # and wait for the delivery callback. Failed sends (with generated
+            # fallback IDs like "line-failed-...") stay as 'sent' so the
+            # fallback channel fires.
+            send_succeeded = not message_id.startswith(f"{pc['channel']}-failed-")
+            initial_status = 'delivered' if pc['channel'] == 'line' and send_succeeded else 'sent'
 
             # Store the message with additional attributes
             store_message(
@@ -36,7 +51,8 @@ def lambda_handler(event, context):
                 use_case=body['use_case'],
                 fallback_channel=body['fc']['channel'],
                 pc_message_sent_timestamp=pc_message_sent_timestamp,
-                fallback_body=body['fc']
+                fallback_body=body['fc'],
+                status=initial_status
             )
             
             # Prepare and send the fallback information to the fallback queue with visibility timeout
@@ -118,7 +134,7 @@ def send_message(channel, sender, recipient, content):
             return aws_message_id
         return None
 
-def store_message(message_id, recipient, sender, send_body, channel, use_case, fallback_channel, pc_message_sent_timestamp, fallback_body):
+def store_message(message_id, recipient, sender, send_body, channel, use_case, fallback_channel, pc_message_sent_timestamp, fallback_body, status='sent'):
     table = dynamodb.Table(os.environ['DYNAMODB_TABLE_NAME'])
     table.put_item(Item={
         'messageId': message_id,
@@ -127,7 +143,7 @@ def store_message(message_id, recipient, sender, send_body, channel, use_case, f
         'message': str(send_body),
         'primary_channel': channel,
         'use_case': use_case,
-        'status': 'sent',
+        'status': status,
         'fallback_channel': fallback_channel,
         'pc_message_sent_timestamp': pc_message_sent_timestamp,
         'fallback_body': fallback_body
