@@ -37,7 +37,6 @@ cdk deploy
 - `ApiUrl`: Your API Gateway endpoint
 - `ApiKeyValueOutput`: Your API key for authentication
 - `LINESecretName`: Secrets Manager secret name
-- `LINEWebhookUrl`: Webhook URL for LINE configuration
 
 ## Step 2: Configure LINE Credentials
 
@@ -76,17 +75,7 @@ From LINE Developers Console (https://developers.line.biz/console/):
 
 ## Step 3: Configure LINE Webhook
 
-### 3.1 Set Webhook URL in LINE Console
-
-1. Go to LINE Developers Console
-2. Select your channel → "Messaging API" tab
-3. Find "Webhook settings"
-4. Set Webhook URL to: `<LINEWebhookUrl from CDK output>`
-   - Example: `https://abc123.execute-api.us-east-1.amazonaws.com/prod/line-webhook`
-5. Enable "Use webhook"
-6. Click "Verify" to test the connection
-
-### 3.2 Disable Auto-Reply (Optional)
+### 3.1 Disable Auto-Reply (Optional)
 
 To prevent LINE's default auto-reply:
 1. Go to "Messaging API" tab
@@ -102,8 +91,7 @@ You need a LINE user ID to send messages to. Here's how:
 1. In LINE Developers Console, find your bot's QR code or LINE ID
 2. Add the bot as a friend in your LINE mobile app
 3. Send a message to the bot
-4. Check CloudWatch Logs for `LINEEventProcessorLambda`
-5. Look for the `userId` in the webhook event logs
+4. Check the LINE Developers Console webhook logs for the `userId`
 
 ### Option B: Use LINE Messaging API Simulator
 
@@ -216,25 +204,6 @@ curl -X POST \
 3. **Check DynamoDB**: Status should be `sent_fallback`
 4. **Check CloudWatch Logs**:
    - `SecondaryHandlerLambda`: Should show LINE fallback triggered
-
-## Step 7: Test Webhook Events
-
-### 7.1 Trigger a Webhook Event
-
-Send a message TO your LINE bot from your LINE app (not from the bot to you).
-
-### 7.2 Verify Webhook Processing
-
-1. **Check CloudWatch Logs** for `LINEEventProcessorLambda`:
-   ```
-   Webhook signature validated successfully
-   Processing X events from webhook
-   Processing event type: message
-   ```
-
-2. **Verify Signature Validation**:
-   - Logs should show "Webhook signature validated successfully"
-   - No "Invalid webhook signature" errors
 
 ## Step 8: Test Error Scenarios
 
@@ -375,12 +344,10 @@ Send messages using existing channels (email, SMS, WhatsApp) without LINE:
 
 - `/aws/lambda/PrimaryHandlerLambda`: Primary message sending
 - `/aws/lambda/SecondaryHandlerLambda`: Fallback message sending
-- `/aws/lambda/LINEEventProcessorLambda`: Webhook event processing
 
 ### DynamoDB Tables
 
 - **MessageTable**: Message status and metadata
-- **LINEMappingTable**: LINE message ID to AWS message ID mapping
 
 ### Useful AWS CLI Commands
 
@@ -390,9 +357,6 @@ aws logs tail /aws/lambda/PrimaryHandlerLambda --follow
 
 # Check DynamoDB message status
 aws dynamodb scan --table-name <MessageTableName> --max-items 10
-
-# Check LINE mapping table
-aws dynamodb scan --table-name <LINEMappingTableName> --max-items 10
 
 # View SQS queue messages
 aws sqs receive-message --queue-url <FallbackQueueUrl>

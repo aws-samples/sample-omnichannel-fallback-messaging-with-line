@@ -52,26 +52,7 @@ export class CdkBackendStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
-    // DynamoDB table for LINE message id mapping
-    const lineMappingTable = new dynamodb.Table(this, "LINEMappingTable", {
-      partitionKey: { name: "line_msg_id", type: dynamodb.AttributeType.STRING },
-      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
-      removalPolicy: RemovalPolicy.RETAIN,
-      timeToLiveAttribute: "ttl",
-    });
 
-    // Add CDK Nag suppression for LINE mapping table
-    NagSuppressions.addResourceSuppressions(
-      lineMappingTable,
-      [
-        {
-          id: "AwsSolutions-DDB3",
-          reason:
-            "Point-in-time recovery is not required for LINE mapping table as it contains temporary mapping data with 7-day TTL. Data loss is acceptable for this use case.",
-        },
-      ],
-      true
-    );
 
     // Secrets Manager secret for LINE credentials
     const lineCredentialsSecret = new secretsmanager.Secret(this, "LINECredentialsSecret", {
@@ -235,7 +216,7 @@ export class CdkBackendStack extends Stack {
         },
         requestTemplates: {
           "application/json":
-            "Action=SendMessage&MessageBody=$util.escapeJavaScript($input.body)",
+            "Action=SendMessage&MessageBody=$util.urlEncode($input.body)",
         },
         integrationResponses: [
           {
@@ -293,7 +274,6 @@ export class CdkBackendStack extends Stack {
           DYNAMODB_TABLE_NAME: messageTable.tableName,
           SNS_TOPIC_ARN: snsTopic.topicArn,
           LINE_SECRET_NAME: lineCredentialsSecret.secretName,
-          LINE_MAPPING_TABLE: lineMappingTable.tableName,
         },
       }
     );
@@ -311,7 +291,6 @@ export class CdkBackendStack extends Stack {
         environment: {
           DYNAMODB_TABLE_NAME: messageTable.tableName,
           LINE_SECRET_NAME: lineCredentialsSecret.secretName,
-          LINE_MAPPING_TABLE: lineMappingTable.tableName,
         },
       }
     );
@@ -365,62 +344,12 @@ export class CdkBackendStack extends Stack {
       }
     );
 
-    // LINE Event Processor Lambda
-    const lineEventProcessorLambda = new lambda.Function(
-      this,
-      "LINEEventProcessorLambda",
-      {
-        runtime: lambda.Runtime.PYTHON_3_12,
-        code: lambda.Code.fromAsset("lib/lambdas/LINEEventProcessorLambda"),
-        handler: "index.lambda_handler",
-        timeout: Duration.seconds(30),
-        memorySize: 256,
-        environment: {
-          DYNAMODB_TABLE_NAME: messageTable.tableName,
-          LINE_MAPPING_TABLE: lineMappingTable.tableName,
-          LINE_SECRET_NAME: lineCredentialsSecret.secretName,
-        },
-      }
-    );
-
-    // LINE Webhook API Gateway endpoint
-    const lineWebhook = api.root.addResource("line-webhook");
-    const lineWebhookIntegration = new apigateway.LambdaIntegration(lineEventProcessorLambda);
-    
-    const lineWebhookMethod = lineWebhook.addMethod("POST", lineWebhookIntegration, {
-      authorizationType: apigateway.AuthorizationType.NONE,
-      methodResponses: [
-        { statusCode: "200" },
-        { statusCode: "401" },
-        { statusCode: "500" }
-      ],
-    });
-
-    // Add CDK Nag suppressions for LINE webhook endpoint
-    NagSuppressions.addResourceSuppressions(
-      lineWebhookMethod,
-      [
-        {
-          id: "AwsSolutions-APIG4",
-          reason:
-            "LINE webhook uses signature validation in Lambda instead of API Gateway authorization. Signature is validated using HMAC-SHA256 with channel secret.",
-        },
-        {
-          id: "AwsSolutions-COG4",
-          reason:
-            "LINE webhook authentication is handled via signature validation in Lambda, not Cognito. This follows LINE's webhook security model.",
-        },
-      ],
-      true
-    );
-
     // Grant KMS Decrypt permissions to Lambda
     kmsKey.grantDecrypt(primaryHandlerLambda);
     kmsKey.grantDecrypt(secondaryHandlerLambda);
     kmsKey.grantDecrypt(emailEventProcessorLambda);
     kmsKey.grantDecrypt(smsEventProcessorLambda);
     kmsKey.grantDecrypt(whatsappEventProcessorLambda);
-    kmsKey.grantDecrypt(lineEventProcessorLambda);
 
     // Grant DynamoDB and SQS permissions for primaryHandlerLambda
     //messageTable.grantReadWriteData(primaryHandlerLambda);
@@ -449,7 +378,7 @@ export class CdkBackendStack extends Stack {
           "dynamodb:GetItem",
         ],
         effect: iam.Effect.ALLOW,
-        resources: [messageTable.tableArn, fallbackQueue.queueArn, lineMappingTable.tableArn],
+        resources: [messageTable.tableArn, fallbackQueue.queueArn],
       })
     );
 
@@ -486,7 +415,7 @@ export class CdkBackendStack extends Stack {
           "dynamodb:PutItem",
         ],
         effect: iam.Effect.ALLOW,
-        resources: [messageTable.tableArn, fallbackQueue.queueArn, whatsappMappingTable.tableArn, lineMappingTable.tableArn],
+        resources: [messageTable.tableArn, fallbackQueue.queueArn, whatsappMappingTable.tableArn],
       })
     );
 
@@ -519,17 +448,6 @@ export class CdkBackendStack extends Stack {
         resources: [messageTable.tableArn, whatsappMappingTable.tableArn, fallbackQueue.queueArn],
       })
     );
-
-    lineEventProcessorLambda.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["dynamodb:GetItem", "dynamodb:UpdateItem"],
-        effect: iam.Effect.ALLOW,
-        resources: [messageTable.tableArn, lineMappingTable.tableArn],
-      })
-    );
-
-    // Grant Secrets Manager read permission for LINE credentials
-    lineCredentialsSecret.grantRead(lineEventProcessorLambda);
 
     // Subscribe Email, SMS and WhatsApp processor Lambdas to SNS
     snsTopic.addSubscription(
@@ -713,11 +631,6 @@ export class CdkBackendStack extends Stack {
       description: "Secrets Manager secret name for LINE credentials",
     });
 
-    new cdk.CfnOutput(this, "LINEWebhookUrl", {
-      value: `${api.url}line-webhook`,
-      description: "LINE webhook endpoint URL",
-    });
-
     /**************************************************************************************************************
      * Nag Suppressions Outputs *
      **************************************************************************************************************/
@@ -730,7 +643,6 @@ export class CdkBackendStack extends Stack {
       secondaryHandlerLambda,
       SMSInfraLambda,
       whatsappEventProcessorLambda,
-      lineEventProcessorLambda,
     ];
 
     lambdaFunctions.forEach((lambdaFunction) => {

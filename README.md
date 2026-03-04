@@ -8,9 +8,8 @@ Users can send Email, SMS, WhatsApp, or LINE messages as the primary and fallbac
 
 ## Architecture
 
-![ArchitectureDiagram](docs/ArchitectureDiagram.png)
 
-- **Amazon API Gateway:** This exposes an API endpoint secured by an API key to send messages via multiple channels (Email, SMS, WhatsApp, and LINE). The user sends the message payload with details of the primary and fallback channels via this gateway. A separate webhook endpoint (`/line-webhook`) receives delivery events from LINE.
+- **Amazon API Gateway:** This exposes an API endpoint secured by an API key to send messages via multiple channels (Email, SMS, WhatsApp, and LINE). The user sends the message payload with details of the primary and fallback channels via this gateway.
 
 - **Amazon SQS (Simple Queue Service):** Messages received by the API Gateway are placed into a queue in SQS. This ensures that messages are processed asynchronously and reliably, even during traffic spikes or when the system is busy.
 
@@ -22,13 +21,13 @@ Users can send Email, SMS, WhatsApp, or LINE messages as the primary and fallbac
 
 - **Amazon SNS (Simple Notification Service):** SNS plays a key role in tracking message events. It captures success or failure events related to the message's delivery (such as delivered, bounced, or failed) for Email, SMS, and WhatsApp. These events are forwarded to the Lambda Event Processor for further handling. Each channel has its own Lambda function but for simplicity the architecture diagram groups them under **Event Processor**.
 
-- **AWS Lambda Event Processor:** This function is triggered by SNS and processes delivery status updates. It updates the status of each message (delivered, failed) in DynamoDB and also maps AWS message IDs to WhatsApp and LINE message IDs for tracking messages across different platforms.
+- **AWS Lambda Event Processor:** This function is triggered by SNS and processes delivery status updates. It updates the status of each message (delivered, failed) in DynamoDB and also maps AWS message IDs to WhatsApp message IDs for tracking messages across different platforms.
 
-- **Amazon DynamoDB (Message ID Mapping Tables):** These DynamoDB tables store mappings between AWS message IDs and platform-specific message IDs (WhatsApp and LINE). Since these platforms return their own message IDs, these mappings help the solution track status updates across different platforms. The LINE mapping table uses TTL (7-day retention) for automatic cleanup.
+- **Amazon DynamoDB (Message ID Mapping Tables):** These DynamoDB tables store mappings between AWS message IDs and platform-specific message IDs (WhatsApp). Since WhatsApp returns its own message IDs, these mappings help the solution track status updates across different platforms.
 
-- **Amazon DynamoDB (Messages Status Table):** This table stores the delivery status of all messages, including whether the message was delivered, failed, or is pending fallback. It is updated by the Lambda Event Processor based on events received from SNS or webhooks.
+- **Amazon DynamoDB (Messages Status Table):** This table stores the delivery status of all messages, including whether the message was delivered, failed, or is pending fallback. It is updated by the Lambda Event Processor based on events received from SNS. For LINE, delivery status is determined immediately from the LINE API response (HTTP 200 = delivered).
 
-- **AWS Secrets Manager:** Stores LINE Messenger credentials (channel access token and channel secret) securely. These credentials are retrieved by Lambda functions when sending LINE messages or validating webhook signatures.
+- **AWS Secrets Manager:** Stores LINE Messenger credentials (channel access token and channel secret) securely. These credentials are retrieved by Lambda functions when sending LINE messages.
 
 ### Prerequisites:
 
@@ -65,21 +64,13 @@ aws secretsmanager update-secret \
   }'
 ```
 
-#### 2. Configure LINE Webhook URL
-
-1. Get the webhook URL from CDK stack outputs (look for `LINEWebhookUrl`)
-2. Go to LINE Developers Console → Your Channel → Messaging API settings
-3. Set the Webhook URL to the value from stack outputs (e.g., `https://xxxxx.execute-api.region.amazonaws.com/prod/line-webhook`)
-4. Enable "Use webhook"
-5. Click "Verify" to test the webhook connection
-
-#### 3. Get LINE User IDs for Testing
+#### 2. Get LINE User IDs for Testing
 
 LINE uses unique user IDs (format: `Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`) instead of usernames. To get a user ID:
 
 1. Add your LINE bot as a friend in the LINE app
 2. Send any message to the bot
-3. Check CloudWatch Logs for the LINEEventProcessorLambda - the user ID will appear in the webhook event logs
+3. Use the LINE Developers Console to check recent webhook events for user IDs
 
 Alternatively, use the LINE Messaging API to retrieve user IDs programmatically.
 
@@ -122,9 +113,7 @@ When using LINE as a channel, include the `line` object in your API request:
 The LINE integration follows these patterns:
 
 - **Message Sending**: Lambda functions call LINE Messaging API directly using channel access token
-- **Delivery Tracking**: LINE webhook events are received at `/line-webhook` endpoint
-- **Message ID Mapping**: DynamoDB table maps LINE message IDs to AWS message IDs for status tracking
-- **Security**: Webhook signatures validated using HMAC-SHA256 with channel secret
+- **Delivery Tracking**: LINE API HTTP 200 response means the message was accepted and delivered. Unlike Email/SMS/WhatsApp which use SNS callbacks, LINE status is determined immediately from the API response.
 - **Credential Management**: Credentials cached in Lambda execution context to reduce Secrets Manager API calls
 
 ### Send messages payload:
@@ -277,7 +266,6 @@ After successful deployment:
    - `ApiUrl`: API Gateway endpoint for sending messages
    - `ApiKeyValueOutput`: API key for authentication (changes on each deployment)
    - `LINESecretName`: Secrets Manager secret name for LINE credentials
-   - `LINEWebhookUrl`: Webhook endpoint URL for LINE configuration
 
 2. **Configure LINE** (if using LINE channel): Follow the LINE setup steps in the "LINE Messenger Integration" section above
 
@@ -288,29 +276,23 @@ After successful deployment:
 - The API key changes with each deployment - update your test scripts accordingly
 - LINE credentials must be manually updated in Secrets Manager after deployment
 - SES identities must be verified before sending emails
-- The stack uses CDK Nag for security validation with documented suppressions for LINE-specific patterns
+- The stack uses CDK Nag for security validation with documented suppressions
 
 ## Code Changes Summary
 
 The LINE Messenger integration adds the following to the existing infrastructure:
 
 ### New Components
-- **LINEEventProcessorLambda**: Processes LINE webhook events with HMAC-SHA256 signature validation
-- **LINE Mapping DynamoDB Table**: Maps LINE message IDs to AWS message IDs (7-day TTL)
 - **Secrets Manager Secret**: Stores LINE channel credentials securely
-- **API Gateway Endpoint**: `/line-webhook` for receiving LINE delivery events
 
 ### Modified Components
-- **PrimaryHandlerLambda**: Added LINE sending capability via LINE Messaging API
+- **PrimaryHandlerLambda**: Added LINE sending capability via LINE Messaging API. LINE messages are marked as `delivered` immediately on successful API response (HTTP 200), since LINE doesn't provide delivery receipt webhooks.
 - **SecondaryHandlerLambda**: Added LINE fallback support
 - **CDK Stack**: Infrastructure definitions for LINE resources and IAM permissions
 
 ### Key Features
-- Message ID mapping for correlating LINE webhook events with internal message tracking
 - Credential caching to reduce Secrets Manager API calls and improve performance
-- Webhook signature validation for security
 - Automatic message truncation for LINE's 5000 character limit
-- TTL-based cleanup of mapping table entries
 
 All changes maintain backward compatibility with existing channels (Email, SMS, WhatsApp).
 
@@ -326,8 +308,7 @@ See [TESTING_GUIDE.md](TESTING_GUIDE.md) for comprehensive testing instructions 
 
 - API Gateway endpoints secured with API keys
 - LINE webhook signatures validated using HMAC-SHA256
-- Credentials stored in AWS Secrets Manager with encryption at rest
-- IAM policies follow least privilege principle
+- Credentials stored in AWS Secrets Manager with encryption at rest- IAM policies follow least privilege principle
 - CDK Nag validation ensures security best practices
 
 ## License

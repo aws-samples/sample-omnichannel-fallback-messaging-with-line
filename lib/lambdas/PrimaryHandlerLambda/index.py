@@ -14,8 +14,7 @@ def lambda_handler(event, context):
     print(event)
     
     for record in event['Records']:
-        body_str = record['body'].encode().decode('unicode_escape')
-        body = json.loads(body_str)
+        body = json.loads(record['body'])
         
         if body['use_case'] == "fallback":
             # Handle the primary channel
@@ -128,9 +127,7 @@ def send_message(channel, sender, recipient, content):
         
         # send_line returns a tuple of (aws_message_id, line_message_id)
         if result:
-            aws_message_id, line_message_id = result
-            # Store the mapping between AWS and LINE message IDs
-            store_line_mapping(aws_message_id, line_message_id)
+            aws_message_id, _ = result
             return aws_message_id
         return None
 
@@ -147,25 +144,4 @@ def store_message(message_id, recipient, sender, send_body, channel, use_case, f
         'fallback_channel': fallback_channel,
         'pc_message_sent_timestamp': pc_message_sent_timestamp,
         'fallback_body': fallback_body
-    })
-
-def store_line_mapping(aws_message_id, line_message_id):
-    """
-    Store mapping between AWS and LINE message IDs.
-    
-    Args:
-        aws_message_id: AWS-generated message ID
-        line_message_id: LINE platform message ID
-    """
-    import time
-    mapping_table = dynamodb.Table(os.environ['LINE_MAPPING_TABLE'])
-    
-    # Calculate TTL (7 days from now)
-    ttl = int(time.time()) + (7 * 24 * 60 * 60)
-    
-    mapping_table.put_item(Item={
-        'line_msg_id': line_message_id,
-        'aws_msg_id': aws_message_id,
-        'timestamp': datetime.utcnow().isoformat(),
-        'ttl': ttl
     })
