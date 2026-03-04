@@ -1,248 +1,62 @@
-# Omnichannel Fallback Solution
+# Omnichannel Fallback Messaging
 
-A repository for a Omni-channel Fallback solution that uses Amazon API Gateway, AWS Lambda, Amazon Simple Email Service (SES), AWS End User Messaging, and LINE Messenger.
-
-## Solution info:
-
-Users can send Email, SMS, WhatsApp, or LINE messages as the primary and fallback channels using the API Gateway endpoint. The payload specifies the primary and fallback channel as well as sender, receiver addresses, message and how much time (fallback_seconds) the solution will wait for a successful delivery before it sends the message using the secondary channel.
+A serverless messaging solution that sends messages through multiple channels (Email, SMS, WhatsApp, LINE) with automatic fallback. If the primary channel fails to deliver within a configurable timeout, the message is automatically sent via a fallback channel.
 
 ## Architecture
 
+![Architecture Diagram](docs/architecture-diagram.png)
 
-- **Amazon API Gateway:** This exposes an API endpoint secured by an API key to send messages via multiple channels (Email, SMS, WhatsApp, and LINE). The user sends the message payload with details of the primary and fallback channels via this gateway.
+The solution uses an event-driven serverless architecture:
 
-- **Amazon SQS (Simple Queue Service):** Messages received by the API Gateway are placed into a queue in SQS. This ensures that messages are processed asynchronously and reliably, even during traffic spikes or when the system is busy.
+1. **Amazon API Gateway** exposes a REST endpoint secured by an API key. The user sends a message payload specifying primary and fallback channels.
+2. **Amazon SQS** queues the message for asynchronous processing.
+3. **AWS Lambda (Primary Handler)** sends the message via the primary channel (Email, SMS, WhatsApp, or LINE) and records the message in DynamoDB.
+4. **SQS Visibility Timeout** keeps the message invisible in the fallback queue for the configured `fallback_seconds`. If no successful delivery event arrives in time, the message becomes visible for fallback processing.
+5. **AWS Lambda (Secondary Handler)** checks DynamoDB for delivery status. If the primary channel failed or timed out, it sends via the fallback channel.
+6. **Amazon SNS** captures delivery events (delivered, bounced, failed) for Email, SMS, and WhatsApp. Per-channel Event Processor Lambdas update DynamoDB accordingly.
+7. **Amazon DynamoDB** stores message status and WhatsApp message ID mappings.
+8. **AWS Secrets Manager** stores LINE channel credentials securely, retrieved by Lambda at runtime with in-memory caching.
 
-- **AWS Lambda (Primary Message Handler):** This Lambda function is triggered by SQS. It retrieves the message from the SQS queue and sends it via the primary channel (Email, SMS, WhatsApp, or LINE). The primary handler also tracks the message status and logs it in DynamoDB.
+For LINE, delivery status is determined immediately from the LINE API response (HTTP 200 = delivered), unlike Email/SMS/WhatsApp which rely on asynchronous SNS delivery callbacks.
 
-- **Amazon SQS Visibility Timeout:** This configuration ensures that a message remains invisible in the queue for a certain period (specified in the API request body) while the primary handler attempts to deliver it. If delivery fails or times out, the message becomes visible again for retry or fallback.
+## Prerequisites
 
-- **AWS Lambda (Secondary Message Handler):** If the primary message fails or a fallback period elapses, this Lambda function semds the message received from SQS, via the fallback channel. This ensures message delivery even if the primary channel fails.
+- **Node.js** (>=14.x) and **npm**
+- **AWS CLI** configured with credentials
+- **AWS CDK CLI** (`npm install -g aws-cdk`)
+- **Bootstrapped AWS environment** (`cdk bootstrap`)
 
-- **Amazon SNS (Simple Notification Service):** SNS plays a key role in tracking message events. It captures success or failure events related to the message's delivery (such as delivered, bounced, or failed) for Email, SMS, and WhatsApp. These events are forwarded to the Lambda Event Processor for further handling. Each channel has its own Lambda function but for simplicity the architecture diagram groups them under **Event Processor**.
+### Channel Requirements
 
-- **AWS Lambda Event Processor:** This function is triggered by SNS and processes delivery status updates. It updates the status of each message (delivered, failed) in DynamoDB and also maps AWS message IDs to WhatsApp message IDs for tracking messages across different platforms.
+At minimum, configure one primary and one fallback channel:
 
-- **Amazon DynamoDB (Message ID Mapping Tables):** These DynamoDB tables store mappings between AWS message IDs and platform-specific message IDs (WhatsApp). Since WhatsApp returns its own message IDs, these mappings help the solution track status updates across different platforms.
+| Channel | Service | Required Setup |
+|---------|---------|---------------|
+| SMS | AWS End User Messaging | Provision a simulator origination number (or real number). SMS configuration set is created by CDK. |
+| Email | Amazon SES | Verify at least one sending identity. If in SES sandbox, verify recipient email too. SES configuration set is created by CDK. |
+| WhatsApp | AWS End User Messaging Social | WABA with linked phone number. WhatsApp event destination to the SNS topic must be configured manually via CLI (see below). |
+| LINE | LINE Messaging API | LINE Developers account, Messaging API channel, channel access token and channel secret. Credentials stored in Secrets Manager after deployment. |
 
-- **Amazon DynamoDB (Messages Status Table):** This table stores the delivery status of all messages, including whether the message was delivered, failed, or is pending fallback. It is updated by the Lambda Event Processor based on events received from SNS. For LINE, delivery status is determined immediately from the LINE API response (HTTP 200 = delivered).
+SMS is the simplest channel to test with since it supports simulator phone numbers — no real phone number is needed.
 
-- **AWS Secrets Manager:** Stores LINE Messenger credentials (channel access token and channel secret) securely. These credentials are retrieved by Lambda functions when sending LINE messages.
+### WhatsApp Event Destination Setup
 
-### Prerequisites:
-
-1. Have at least one verified SES sending identity and if you are in the SES sandbox, one verified email address for receiving.
-
-### Deployment:
-
-Follow the deployment and test steps in the [Deployment Guide](Deployment_Guide.md)
-
-## LINE Messenger Integration
-
-This solution includes LINE Messenger as a messaging channel. LINE integration requires additional setup steps after deployment.
-
-### LINE Setup Prerequisites
-
-1. **LINE Developers Account**: Create an account at [LINE Developers Console](https://developers.line.biz/)
-2. **LINE Messaging API Channel**: Create a new Messaging API channel in your LINE provider
-3. **Channel Credentials**: Obtain your channel access token and channel secret
-
-### Post-Deployment LINE Configuration
-
-After deploying the CDK stack, complete these steps to enable LINE messaging:
-
-#### 1. Update LINE Credentials in Secrets Manager
-
-The deployment creates a Secrets Manager secret with placeholder values. Update it with your actual LINE credentials:
+The CDK stack creates SES and SMS event destinations automatically, but WhatsApp event destinations must be configured manually. Without this, WhatsApp delivery events won't reach the SNS topic and fallback logic won't work correctly for WhatsApp as a primary channel.
 
 ```bash
-aws secretsmanager update-secret \
-  --secret-id line-messenger-credentials \
-  --secret-string '{
-    "channel_access_token": "YOUR_CHANNEL_ACCESS_TOKEN",
-    "channel_secret": "YOUR_CHANNEL_SECRET"
-  }'
+# Get your WABA ID
+aws socialmessaging list-linked-whatsapp-business-accounts
+
+# Get the SNS topic ARN from your stack outputs or:
+aws sns list-topics --query "Topics[?contains(TopicArn, 'EUMEvents')]"
+
+# Set the event destination
+aws socialmessaging put-whatsapp-business-account-event-destinations \
+  --id <your-waba-id> \
+  --event-destinations '[{"eventDestinationArn":"<your-eum-events-sns-topic-arn>"}]'
 ```
-
-#### 2. Get LINE User IDs for Testing
-
-LINE uses unique user IDs (format: `Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`) instead of usernames. To get a user ID:
-
-1. Add your LINE bot as a friend in the LINE app
-2. Send any message to the bot
-3. Use the LINE Developers Console to check recent webhook events for user IDs
-
-Alternatively, use the LINE Messaging API to retrieve user IDs programmatically.
-
-### LINE Message Format
-
-When using LINE as a channel, include the `line` object in your API request:
-
-```json
-{
-  "use_case": "fallback",
-  "fallback_seconds": 30,
-  "pc": {
-    "channel": "line",
-    "sender": "not-used",
-    "recipient": "U1234567890abcdef1234567890abcdef",
-    "line": {
-      "message": "Your message text here"
-    }
-  },
-  "fc": {
-    "channel": "email",
-    "sender": "sender@example.com",
-    "recipient": "recipient@example.com",
-    "email": {
-      "subject": "Fallback notification",
-      "text": "Your message text here"
-    }
-  }
-}
-```
-
-**Notes:**
-- `recipient` must be a valid LINE user ID (starts with 'U')
-- `sender` field is not used by LINE but required by the API schema
-- LINE messages have a 5000 character limit (automatically truncated if exceeded)
-- LINE webhook events use HMAC-SHA256 signature validation for security
-
-### LINE Architecture Details
-
-The LINE integration follows these patterns:
-
-- **Message Sending**: Lambda functions call LINE Messaging API directly using channel access token
-- **Delivery Tracking**: LINE API HTTP 200 response means the message was accepted and delivered. Unlike Email/SMS/WhatsApp which use SNS callbacks, LINE status is determined immediately from the API response.
-- **Credential Management**: Credentials cached in Lambda execution context to reduce Secrets Manager API calls
-
-### Send messages payload:
-
-Below you can find the API request body and explanation for each field:
-
-```
-{
-    "use_case": "<fallback or broadcast>",
-    "fallback_seconds":"<number of seconds until fallback channel>",
-    "pc": {
-        "channel": "<sms/whatsapp/email>",
-        "sender": "<phone pool/phone number id/email>",
-        "recipient":"<phone number or email>",
-        "email": {
-            "subject": "<email subject>",
-            "text": "<text>",
-            "html": "<html>",
-            "template": "<SES template name>",
-            "configuration_set": "<configuration set name>"
-        },
-        "sms": {
-            "message": "<the SMS content>",
-            "message_type": "<PROMOTIONAL/TRANSACTIONAL>",
-            "configuration_set": "<configuration set name>"
-        },
-        "whatsapp": {
-            "message": "<the Whatsapp message content>",
-        }
-    },
-    "fc": {
-        "channel": "<sms/whatsapp/email>",
-        "sender": "<phone pool/phone number id/email>",
-        "recipient":"<phone number or email>",
-        "email": {
-            "subject": "<email subject>",
-            "text": "<email body text>",
-            "html": "<email body html>",
-            "template": "<SES template name>",
-            "configuration_set": "<configuration set name>"
-        },
-        "sms": {
-            "message": "<the SMS content>",
-            "message_type": "<PROMOTIONAL/TRANSACTIONAL>",
-            "configuration_set": "<configuration set name>"
-        },
-        "whatsapp": {
-            "message": "<the Whatsapp message content>",
-        }
-    }
-}
-```
-
-- **use_case (mandatory)**: This takes two values **fallback** or **broadcast**. Fallback will send the message using the primary channel and if there is no successful delivery event after the specified **fallback_seconds** period, it will send the message using the fallback channel. The blast option sends from both the primary and fallback channels at the same time.
-
-- **fallback_seconds (optional)**: Specifies how many seconds the solution should wait for successful message delivery from the primary channel before sending the message using the fallback channel.
-
-- **pc (mandatory)**: PC stands for primary channel and it is the first channel the solution uses to send the message. This object is required even if the **use_case** is **blast**.
-
-  - **channel (mandatory)**: Takes one of the following values: **sms**, **whatsapp**, **email**, or **line**. Depending on the choice, the solution will use the respective API to send the message.
-  - **sender (mandatory)**: The sender value depends on the channel. **SMS** takes the value of the originating identity or phone pool ID, **WhatsApp** takes the phone number, **Email** takes the email address, and **LINE** takes any value (not used by LINE API but required by schema). When selecting SMS or WhatsApp, ensure the phone number is in E164 format: <+country_code><phone_number>. To retain the "+" symbol in URLs, replace it with "%2B". For example, "+44" should be encoded as "%2B44".
-  - **recipient (mandatory)**: The recipient value depends on the channel. **SMS** and **WhatsApp** take the phone number, **Email** takes a valid email address, and **LINE** takes the LINE user ID (format: Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx).
-
-  - **email (optional)**: The email object contains fields specific to email communication.
-
-    - **subject (mandatory for Email)**: The subject line of the email.
-    - **text (optional)**: The plain text version of the email body.
-    - **html (optional)**: The HTML version of the email body.
-    - **template (optional)**: The name of the SES (Simple Email Service) template to be used for the email.
-    - **configuration_set (optional)**: The configuration set name for event tracking. It allows the user to specify the events they want to track (e.g., delivery, bounce, complaint) and where to send them. This is essential for fallback logic but optional here, as it can be set at a higher level in SES.
-
-  - **sms (optional)**: The SMS object contains fields specific to SMS communication.
-    - **message (mandatory for SMS)**: The content of the SMS.
-    - **message_type (mandatory for SMS)**: The type of SMS message, which can be **PROMOTIONAL** or **TRANSACTIONAL**.
-    - **configuration_set (mandatory)**: The configuration set name for event tracking. This field is critical for ensuring the solution can properly track delivery or failure events to decide whether to trigger the fallback channel.
-
-  - **whatsapp (optional)**: The WhatsApp object contains fields specific to WhatsApp communication.
-    - **message (mandatory for WhatsApp)**: The content of the WhatsApp message.
-
-  - **line (optional)**: The LINE object contains fields specific to LINE communication.
-    - **message (mandatory for LINE)**: The content of the LINE message. Maximum 5000 characters (automatically truncated if exceeded).
-
-- **fc (mandatory)**: FC stands for fallback channel and is used if the primary channel fails to deliver the message successfully after the specified **fallback_seconds** period. This object is required even if the **use_case** is **broadcast**. The structure of this object is the same as **pc**.
-
-## Configuration Options
-
-This project uses a `config.params.json` file to specify various configuration options. You can customize the following options according to your requirements:
-
-### SES Configuration Options
-
-1. **configSetName** (string): The name of the Amazon SES configuration set to be created. This configuration set will be used to monitor email sending events.
-
-2. **createSESConfigSet** (boolean): A flag to control whether the Amazon SES configuration set should be created or not. Set this to `true` if you want to create the configuration set, or `false` to skip its creation.
-
-If `createSESConfigSet` is set to `true`, the project will create an Amazon SES configuration set with the name specified in `configSetName`. This configuration set will monitor the following email sending events:
-
-- Send
-- Rendering Failure
-- Reject
-- Delivery
-- Hard Bounce
-- Complaint
-- Delivery Delay
-- Subscription
-- Open
-- Click
-
-These events will be published to an Amazon SNS topic named `EUMEvents`.
-
-If `createSESConfigSet` is set to `false`, the Amazon SES configuration set and the associated event monitoring will not be created.
-
-### SMS Configuration Options
-
-1. **smsConfigSetName** (string): The name of the Amazon SMS configuration set to be created. This configuration set will be used to monitor SMS sending events.
-
-2. **createSMSConfigSet** (boolean): A flag to control whether the Amazon SMS configuration set should be created or not. Set this to `true` if you want to create the configuration set, or `false` to skip its creation.
-
-If `createSMSConfigSet** is set to `true`, the project will create an Amazon SMS configuration set with the name specified in `smsConfigSetName`. This configuration set will monitor the following SMS sending events:
-
-- All SMS Events (Send, Delivery, Bounce, etc.)
-
-These events will be published to the Amazon SNS topic specified in the environment variable `SNS_TOPIC_ARN`.
-
-If `createSMSConfigSet` is set to `false`, the Amazon SMS configuration set and the associated event monitoring will not be created.
-
 
 ## Deployment
-
-### Build and Deploy
 
 ```bash
 # Install dependencies
@@ -260,57 +74,148 @@ npx cdk deploy
 
 ### Post-Deployment Steps
 
-After successful deployment:
+1. **Note Stack Outputs**: The deployment outputs:
+   - `ApiUrl` — API Gateway endpoint for sending messages
+   - `ApiKeyValueOutput` — API key for authentication (changes on each deployment)
+   - `LINESecretName` — Secrets Manager secret name for LINE credentials
 
-1. **Note Stack Outputs**: The deployment will output important values including:
-   - `ApiUrl`: API Gateway endpoint for sending messages
-   - `ApiKeyValueOutput`: API key for authentication (changes on each deployment)
-   - `LINESecretName`: Secrets Manager secret name for LINE credentials
+2. **Configure LINE credentials** (if using LINE):
+   ```bash
+   aws secretsmanager update-secret \
+     --secret-id line-messenger-credentials \
+     --secret-string '{
+       "channel_access_token": "YOUR_CHANNEL_ACCESS_TOKEN",
+       "channel_secret": "YOUR_CHANNEL_SECRET"
+     }'
+   ```
 
-2. **Configure LINE** (if using LINE channel): Follow the LINE setup steps in the "LINE Messenger Integration" section above
+3. **Configure WhatsApp event destination** (if using WhatsApp): See the WhatsApp Event Destination Setup section above.
 
-3. **Test the Integration**: Use the test scripts or follow the [Testing Guide](TESTING_GUIDE.md)
+4. **Test the integration**: Use the test suite or follow the [Deployment Guide](Deployment_Guide.md).
 
-### Deployment Notes
+## API Usage
 
-- The API key changes with each deployment - update your test scripts accordingly
-- LINE credentials must be manually updated in Secrets Manager after deployment
-- SES identities must be verified before sending emails
-- The stack uses CDK Nag for security validation with documented suppressions
+Send a POST request to the API Gateway endpoint with an `x-api-key` header.
 
-## Code Changes Summary
+### Request Body
 
-The LINE Messenger integration adds the following to the existing infrastructure:
+```json
+{
+  "use_case": "fallback",
+  "fallback_seconds": 30,
+  "pc": {
+    "channel": "<sms|whatsapp|email|line>",
+    "sender": "<sender-identifier>",
+    "recipient": "<recipient-identifier>",
+    "sms": { "message": "...", "message_type": "TRANSACTIONAL", "configuration_set": "sms-config-set" },
+    "email": { "subject": "...", "text": "...", "html": "..." },
+    "whatsapp": { "message": "..." },
+    "line": { "message": "..." }
+  },
+  "fc": {
+    "channel": "<sms|whatsapp|email|line>",
+    "sender": "<sender-identifier>",
+    "recipient": "<recipient-identifier>",
+    "sms": { ... },
+    "email": { ... },
+    "whatsapp": { ... },
+    "line": { ... }
+  }
+}
+```
 
-### New Components
-- **Secrets Manager Secret**: Stores LINE channel credentials securely
+### Field Reference
 
-### Modified Components
-- **PrimaryHandlerLambda**: Added LINE sending capability via LINE Messaging API. LINE messages are marked as `delivered` immediately on successful API response (HTTP 200), since LINE doesn't provide delivery receipt webhooks.
-- **SecondaryHandlerLambda**: Added LINE fallback support
-- **CDK Stack**: Infrastructure definitions for LINE resources and IAM permissions
+- **use_case** (required): `"fallback"` (primary then fallback) or `"broadcast"` (both simultaneously)
+- **fallback_seconds** (optional): Seconds to wait for primary delivery before triggering fallback
+- **pc / fc** (required): Primary channel and fallback channel objects
 
-### Key Features
-- Credential caching to reduce Secrets Manager API calls and improve performance
-- Automatic message truncation for LINE's 5000 character limit
+| Field | SMS | Email | WhatsApp | LINE |
+|-------|-----|-------|----------|------|
+| sender | Origination number or phone pool ID | Verified email address | Phone number ID | Any value (not used) |
+| recipient | Phone number (E.164) | Email address | Phone number (E.164) | LINE user ID (`Uxxxx...`) |
+| Channel object | `sms.message`, `sms.message_type`, `sms.configuration_set` | `email.subject`, `email.text`, `email.html` | `whatsapp.message` | `line.message` (max 5000 chars) |
 
-All changes maintain backward compatibility with existing channels (Email, SMS, WhatsApp).
+Include only the channel-specific object that matches your selected channel. Phone numbers must be in E.164 format (e.g., `+14155551234`).
+
+### Example: SMS Primary with LINE Fallback
+
+```bash
+curl -X POST <ApiUrl> \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: <ApiKey>" \
+  -d '{
+    "use_case": "fallback",
+    "fallback_seconds": 30,
+    "pc": {
+      "channel": "sms",
+      "sender": "<origination-number>",
+      "recipient": "<simulator-success-number>",
+      "sms": {
+        "message": "Primary SMS message",
+        "message_type": "TRANSACTIONAL",
+        "configuration_set": "sms-config-set"
+      }
+    },
+    "fc": {
+      "channel": "line",
+      "sender": "not-used",
+      "recipient": "<line-user-id>",
+      "line": {
+        "message": "Fallback via LINE"
+      }
+    }
+  }'
+```
 
 ## Testing
 
-See [TESTING_GUIDE.md](TESTING_GUIDE.md) for comprehensive testing instructions including:
-- Unit tests for Lambda functions
-- Integration tests with actual AWS services
-- Property-based tests for core logic validation
-- Manual testing procedures for each channel
+An integration test suite is included for testing LINE fallback combinations across all configured channels:
+
+```bash
+# Copy and configure test environment
+cp test-config.env.example test-config.env
+# Edit test-config.env with your values
+
+# Run the test suite
+bash test-line-fallback-suite.sh
+```
+
+The test suite auto-detects which channels are configured and runs the appropriate tests:
+- SMS ↔ LINE tests always run (core)
+- Email ↔ LINE tests run if `SES_SENDER` and `EMAIL_RECIPIENT` are set
+- WhatsApp ↔ LINE tests run if `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_RECIPIENT` are set
+
+See the [Deployment Guide](Deployment_Guide.md) for detailed testing and troubleshooting instructions.
+
+## Configuration
+
+The `config.params.json` file controls deployment options:
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `CdkBackendStack` | `FallbackMessagingService` | CloudFormation stack name |
+| `SqsVisibilityTimeout` | `300` | SQS visibility timeout in seconds |
+| `sesConfigSetName` | `ses-config-set` | SES configuration set name |
+| `createSESConfigSet` | `true` | Whether to create the SES configuration set |
+| `smsConfigSetName` | `sms-config-set` | SMS configuration set name |
+| `createSMSConfigSet` | `true` | Whether to create the SMS configuration set |
+| `tags` | — | Resource tags (Application, Environment, Owner, Project) |
 
 ## Security
 
 - API Gateway endpoints secured with API keys
-- LINE webhook signatures validated using HMAC-SHA256
-- Credentials stored in AWS Secrets Manager with encryption at rest- IAM policies follow least privilege principle
+- LINE credentials stored in AWS Secrets Manager with encryption at rest
+- IAM policies follow least privilege principle
 - CDK Nag validation ensures security best practices
+- KMS encryption for SNS topics and secrets
+
+## Cleanup
+
+```bash
+cdk destroy
+```
 
 ## License
 
-This project is licensed under the MIT-0 License. See the LICENSE file for details.
+This project is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file for details.
