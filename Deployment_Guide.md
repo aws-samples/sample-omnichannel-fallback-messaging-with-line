@@ -100,6 +100,15 @@ LINE uses unique user IDs (format: `Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`) rather t
 3. Send any message to the bot
 4. Check the LINE Developers Console webhook logs for the `userId`
 
+The repo includes a helper script that deploys a temporary webhook endpoint for this:
+
+```bash
+./line-webhook-helper.sh deploy    # Create temporary API Gateway + Lambda
+./line-webhook-helper.sh url       # Get the URL to paste into LINE webhook settings
+./line-webhook-helper.sh logs      # Tail logs to see user IDs as messages arrive
+./line-webhook-helper.sh destroy   # Clean up when done
+```
+
 ## Step 4: Test the Deployment
 
 ### Quick Test with curl

@@ -555,6 +555,8 @@ export class CdkBackendStack extends Stack {
           "sms-voice:TagResource",
           "sms-voice:CreateConfigurationSet",
           "sms-voice:CreateEventDestination",
+          "sms-voice:DeleteConfigurationSet",
+          "sms-voice:DeleteEventDestination",
         ],
         effect: iam.Effect.ALLOW,
         resources: ["*"],
