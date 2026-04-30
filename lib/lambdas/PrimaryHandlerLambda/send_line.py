@@ -1,4 +1,5 @@
 import json
+import re
 import uuid
 from line_credentials import get_line_credentials
 
@@ -12,19 +13,39 @@ except ImportError:
     http = None
 
 
+# LINE User IDs are 'U' followed by 32 lowercase hex characters.
+# See: https://developers.line.biz/en/reference/messaging-api/#user
+LINE_USER_ID_PATTERN = re.compile(r"^U[0-9a-f]{32}$")
+
+
+def _is_valid_line_user_id(user_id):
+    """Validate that a LINE User ID matches the expected format."""
+    return isinstance(user_id, str) and bool(LINE_USER_ID_PATTERN.match(user_id))
+
+
 def send_line(sender, recipient, send_body):
     """
     Send a message via LINE Messaging API.
     
     Args:
         sender: LINE channel ID (not used in API call but kept for consistency)
-        recipient: LINE user ID
+        recipient: LINE user ID (must match ^U[0-9a-f]{32}$)
         send_body: Dictionary containing 'message' key with text content
         
     Returns:
-        AWS message ID if successful, None if failed
+        AWS message ID if successful, None if failed or recipient invalid
     """
     try:
+        # Validate LINE User ID format before calling external API.
+        # Rejecting early prevents forwarding malformed/untrusted input to LINE
+        # and avoids wasted API calls (addresses PCSR finding H-4).
+        if not _is_valid_line_user_id(recipient):
+            print(
+                "LINE recipient failed format validation "
+                "(expected 'U' followed by 32 lowercase hex chars). Dropping send."
+            )
+            return None
+
         # Retrieve LINE credentials from Secrets Manager
         credentials = get_line_credentials()
         access_token = credentials['channel_access_token']

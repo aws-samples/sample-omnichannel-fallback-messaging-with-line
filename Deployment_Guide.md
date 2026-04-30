@@ -4,7 +4,7 @@ This guide walks you through deploying and testing the Omnichannel Fallback Mess
 
 ## Prerequisites
 
-1. **Node.js** (>=14.x) — [Download](https://nodejs.org/)
+1. **Node.js** (>=20.x LTS) — [Download](https://nodejs.org/). Node.js 14.x and 16.x are end-of-life and should not be used. 18.x is the absolute minimum; 20.x LTS is recommended as of 2026.
 2. **AWS CLI** — [Install and configure](https://aws.amazon.com/cli/) with `aws configure`
 3. **AWS CDK CLI**:
    ```bash
@@ -183,11 +183,74 @@ The suite auto-detects which channels are configured:
 | WhatsApp fallback fires unnecessarily | Verify WhatsApp event destination points to the correct SNS topic (EUMEvents) |
 | "Failed to retrieve LINE credentials" | Verify Secrets Manager secret `line-messenger-credentials` exists and contains both `channel_access_token` and `channel_secret` |
 
-## Cleanup
+## Security Considerations
 
-```bash
-cdk destroy
-```
+This sample prioritizes clarity over production hardening. Before deploying to production, review the items below and adjust for your workload and compliance obligations.
+
+### Least-privilege IAM
+
+The Lambda execution roles scope DynamoDB, SQS, and Secrets Manager permissions to specific resource ARNs. The send actions for SES (`ses:SendEmail`, `ses:SendTemplatedEmail`), SMS (`sms-voice:SendTextMessage`), and WhatsApp (`social-messaging:SendWhatsAppMessage`) are granted on `resources: ["*"]` because these APIs do not currently support resource-level permissions. This is documented in the CDK Nag suppressions. When you adapt this code, keep resource-level scoping for everything that supports it, and consider restricting send actions further using [service-specific condition keys](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html) where available. See the [AWS Well-Architected Security Pillar](https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/welcome.html) and [Lambda execution role guidance](https://docs.aws.amazon.com/lambda/latest/dg/lambda-intro-execution-role.html).
+
+### Secrets management and rotation
+
+LINE credentials (channel access token and channel secret) are stored in AWS Secrets Manager and retrieved on cold start via `get_line_credentials()`. Automatic rotation is not configured, because the LINE channel access token is issued and rotated manually through the [LINE Developers Console](https://developers.line.biz/console/) and there is no API to rotate it programmatically. You should:
+
+1. Rotate the LINE channel access token periodically (recommended: every 90 days, or per your organization's key rotation policy).
+2. After issuing a new token in the LINE Developers Console, update the Secrets Manager secret:
+   ```bash
+   aws secretsmanager update-secret \
+     --secret-id line-messenger-credentials \
+     --secret-string '{"channel_access_token":"NEW_TOKEN","channel_secret":"SECRET"}'
+   ```
+3. Force the Lambda functions to re-read the secret. The `get_line_credentials()` function uses `@lru_cache(maxsize=1)`, so cached credentials only clear on Lambda cold start. To invalidate immediately, either redeploy the stack (`cdk deploy`) or update the Lambda function's environment variables to trigger a new execution environment.
+
+For channels that support automated rotation (for example, database credentials), see [Secrets Manager rotation](https://docs.aws.amazon.com/secretsmanager/latest/userguide/rotating-secrets.html).
+
+### Data protection and PII retention
+
+This solution stores message metadata and recipient identifiers in DynamoDB. LINE User IDs, phone numbers, and email addresses are personally identifiable information (PII) under regulations including Japan's [APPI](https://www.ppc.go.jp/en/), the EU's [GDPR](https://gdpr.eu/), and the [CCPA](https://oag.ca.gov/privacy/ccpa). What the sample configures:
+
+- **Encryption at rest**: DynamoDB uses AWS-managed encryption by default; Secrets Manager uses KMS.
+- **Encryption in transit**: the LINE API is called over HTTPS; SQS enforces `aws:SecureTransport`.
+- **Point-in-time recovery**: enabled on the `MessageTable`.
+
+What you should configure for production:
+
+- **TTL on the message table**. The sample does not set a DynamoDB TTL attribute, so records persist indefinitely. Add a TTL attribute (for example, `expiresAt` with a Unix timestamp) and have the Lambda handlers populate it based on your retention policy. See [DynamoDB TTL](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html).
+- **Removal policy**. Both tables use `RemovalPolicy.RETAIN` so data is preserved if the stack is deleted. Consider whether this is appropriate for your data handling model; for non-production environments `DESTROY` may be more suitable.
+- **Data residency**. Deploy the stack into the AWS Region(s) required by your data residency obligations.
+- **Deletion and access requests**. Build a process for handling GDPR/APPI subject access and deletion requests against the `MessageTable` and `WhatsAppMappingTable`.
+
+### Input validation
+
+The `send_line` module validates that recipient IDs match the LINE format (`^U[0-9a-f]{32}$`) before calling the external LINE API, and truncates message content to the 5000-character LINE limit. API Gateway has request body and parameter validation enabled. When extending this solution:
+
+- Validate new input fields at the API Gateway model level where possible.
+- Apply the same format validation pattern for recipients of other channels.
+- Sanitize any message content that originates from untrusted sources before forwarding to an external messaging API.
+
+### Delivery semantics
+
+HTTP 200 from the LINE Messaging API means the request was **accepted**, not that the message was **delivered**. LINE does not provide delivery receipts for Push messages. For use cases where delivery certainty matters (for example, healthcare appointment reminders, fraud alerts, or regulated notifications), treat LINE acceptance as "queued for delivery" only, and combine with: a second channel (SMS or email) for critical confirmations, read/delivery receipts at the application layer via a webhook callback where supported, and user-initiated reconfirmation flows. The same caveat applies to any push-style messaging API without a delivery receipt.
+
+### Rate limits and retries
+
+The LINE Messaging API enforces [rate limits](https://developers.line.biz/en/reference/messaging-api/#rate-limits) (currently 2,000 requests/second per channel access token). The sample handles HTTP 429 as a failure without retry, relying on SQS dead-letter queue re-drives (`maxReceiveCount: 5`) and API Gateway throttling (`rateLimit: 100`, `burstLimit: 200`) for resilience. For production at scale:
+
+- Add in-Lambda retry logic with exponential backoff and jitter for HTTP 429 and 5xx responses. Consider `urllib3.Retry` or `botocore.config.Config(retries=...)`-style patterns.
+- Set CloudWatch alarms on Lambda errors, throttles, and duration, and on 4xx/5xx rates for the LINE integration.
+- Consider an upstream token bucket (for example, AWS Step Functions or Kinesis) if you expect sustained volume near the LINE limit.
+
+### Logging, monitoring, and tracing
+
+The sample enables API Gateway JSON access logging and Lambda CloudWatch Logs. For production, also configure:
+
+- **Log retention policies** on each CloudWatch log group (the default is "never expire"). A retention of 30 to 90 days is a reasonable starting point.
+- **CloudWatch alarms** on Lambda errors, DLQ depth, and per-channel failure rates.
+- **AWS X-Ray** tracing on Lambda and API Gateway for end-to-end request visibility across the fallback chain.
+- **Structured logging** (JSON) with consistent fields such as `messageId`, `channel`, and `useCase` so you can filter in CloudWatch Logs Insights.
+
+
 
 ## Additional Resources
 

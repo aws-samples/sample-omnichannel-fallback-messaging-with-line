@@ -105,6 +105,12 @@ curl -X POST <ApiUrl> \
 - IAM policies follow least privilege principle
 - CDK Nag validation ensures security best practices
 - KMS encryption for SNS topics and secrets
+- SQS queues enforce TLS in transit via resource policies
+- DynamoDB tables configured with point-in-time recovery
+
+## Important
+
+This is sample code for demonstration and educational purposes only. It is not intended for production use without further review and hardening. You should work with your own security and compliance teams to meet your organizational requirements before deploying this solution.
 
 ## License
 

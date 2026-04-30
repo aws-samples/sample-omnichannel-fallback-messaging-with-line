@@ -49,3 +49,9 @@ htmlcov/
 
 # Blog content (local only)
 blog/
+
+# PCSR review artifacts (local only)
+pcsr-blog-additions.md
+publishing-to-github.md
+.threatmodel/
+omnichannel-scan.zip
